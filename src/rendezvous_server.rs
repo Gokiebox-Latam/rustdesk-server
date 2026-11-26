@@ -51,7 +51,8 @@ const REG_TIMEOUT: i64 = 30_000;
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 enum Sink {
-    TcpStream(TcpStreamSink),
+    // Gokiebox: Some(cipher) si el cliente hizo KeyExchange (ver gk_kx.rs).
+    TcpStream(TcpStreamSink, Option<crate::gk_kx::Cipher>),
     Ws(WsSink),
 }
 type Sender = mpsc::UnboundedSender<Data>;
@@ -857,7 +858,11 @@ impl RendezvousServer {
         if let Some(sink) = sink.as_mut() {
             if let Ok(bytes) = msg.write_to_bytes() {
                 match sink {
-                    Sink::TcpStream(s) => {
+                    Sink::TcpStream(s, cipher) => {
+                        let bytes = match cipher.as_mut() {
+                            Some(c) => c.enc(&bytes),
+                            None => bytes,
+                        };
                         allow_err!(s.send(Bytes::from(bytes)).await);
                     }
                     Sink::Ws(ws) => {
@@ -1211,9 +1216,54 @@ impl RendezvousServer {
                 }
             }
         } else {
-            let (a, mut b) = Framed::new(stream, BytesCodec::new()).split();
-            sink = Some(Sink::TcpStream(a));
-            while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
+            let (mut a, mut b) = Framed::new(stream, BytesCodec::new()).split();
+            // Gokiebox: KeyExchange como hbbs Pro. Se ofrece al abrir la conexion; si el primer
+            // mensaje del cliente es KeyExchange, el resto del stream va cifrado. Si no, se
+            // sigue en claro como siempre (clientes que no cifran; ellos ignoran el ofrecimiento).
+            let mut kx = None;
+            if let Some(server_sk) = self.inner.sk.as_ref() {
+                let (state, offer) = crate::gk_kx::ServerKx::new(server_sk);
+                if a.send(Bytes::from(offer)).await.is_ok() {
+                    kx = Some(state);
+                }
+            }
+            let mut first = None;
+            let mut recv_cipher = None;
+            let mut send_cipher = None;
+            if let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
+                match (kx, crate::gk_kx::parse_key_exchange(&bytes)) {
+                    (Some(state), Some((keys, picked))) => match state.finish(&keys, picked) {
+                        Ok(c) => {
+                            log::debug!("Tcp connection from {:?} secured (kx v{})", addr, picked);
+                            send_cipher = Some(c.clone());
+                            recv_cipher = Some(c);
+                        }
+                        Err(err) => {
+                            log::warn!("Key exchange with {:?} failed: {}", addr, err);
+                            return Ok(());
+                        }
+                    },
+                    _ => first = Some(bytes),
+                }
+            } else {
+                return Ok(());
+            }
+            sink = Some(Sink::TcpStream(a, send_cipher));
+            if let Some(bytes) = first {
+                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                    if sink.is_none() {
+                        self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+                    }
+                    return Ok(());
+                }
+            }
+            while let Ok(Some(Ok(mut bytes))) = timeout(30_000, b.next()).await {
+                if let Some(c) = recv_cipher.as_mut() {
+                    if let Err(err) = c.dec(&mut bytes) {
+                        log::warn!("Tcp connection from {:?}: {}", addr, err);
+                        break;
+                    }
+                }
                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
                     break;
                 }
