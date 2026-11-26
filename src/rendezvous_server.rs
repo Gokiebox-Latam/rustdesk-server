@@ -105,6 +105,11 @@ impl RendezvousServer {
         let ws_port = port + 2;
         let pm = PeerMap::new().await?;
         log::info!("serial={}", serial);
+        // Gokiebox: solo se informa si esta activo, nunca el valor.
+        log::info!(
+            "GK admin-only connections: {}",
+            if gk_admin_token().is_empty() { "disabled" } else { "enabled" }
+        );
         let rendezvous_servers = get_servers(&get_arg("rendezvous-servers"), "rendezvous-servers");
         log::info!("Listening on tcp/udp :{}", port);
         log::info!("Listening on tcp :{}, extra port for NAT test", nat_port);
@@ -491,6 +496,28 @@ impl RendezvousServer {
                     return true;
                 }
                 Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
+                    // Gokiebox: RequestRelay hacia hbbs tambien INICIA una conexion (hbbs la
+                    // reenvia al equipo destino y este abre el relay). En el original no se
+                    // valida ninguna clave aqui, asi que sin este chequeo cualquiera podria
+                    // saltarse el de PunchHoleRequest. Con GK_ADMIN_TOKEN exigimos el token.
+                    if !gk_admin_token().is_empty() {
+                        if !gk_is_admin(&rf.licence_key) {
+                            log::warn!(
+                                "Relay request denied from {} for peer {} - invalid key",
+                                addr,
+                                rf.id
+                            );
+                            let mut msg_out = RendezvousMessage::new();
+                            msg_out.set_relay_response(RelayResponse {
+                                refuse_reason: "Key mismatch".to_owned(),
+                                ..Default::default()
+                            });
+                            Self::send_to_sink(sink, msg_out).await;
+                            return false;
+                        }
+                        // No reenviar el token al equipo destino.
+                        rf.licence_key = Default::default();
+                    }
                     // there maybe several attempt, so sink can be none
                     if let Some(sink) = sink.take() {
                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
@@ -679,7 +706,14 @@ impl RendezvousServer {
         ws: bool,
     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
         let mut ph = ph;
-        if !key.is_empty() && ph.licence_key != key {
+        // Gokiebox: con GK_ADMIN_TOKEN configurado, iniciar una conexion exige el token
+        // de administrador (la clave publica ya NO basta). Sin token: chequeo original.
+        let denied = if !gk_admin_token().is_empty() {
+            !gk_is_admin(&ph.licence_key)
+        } else {
+            !key.is_empty() && ph.licence_key != key
+        };
+        if denied {
             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {

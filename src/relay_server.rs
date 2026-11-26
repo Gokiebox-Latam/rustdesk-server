@@ -48,6 +48,11 @@ const BLOCKLIST_FILE: &str = "blocklist.txt";
 #[tokio::main(flavor = "multi_thread")]
 pub async fn start(port: &str, key: &str) -> ResultType<()> {
     let key = get_server_sk(key);
+    // Gokiebox: solo se informa si esta activo, nunca el valor.
+    log::info!(
+        "GK admin token on relay: {}",
+        if crate::common::gk_admin_token().is_empty() { "disabled" } else { "enabled" }
+    );
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
         let mut contents = String::new();
         if file.read_to_string(&mut contents).is_ok() {
@@ -427,7 +432,13 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
     if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
-                if !key.is_empty() && rf.licence_key != key {
+                // Gokiebox: el lado controlado llega con la clave publica y el admin puede
+                // llegar con la clave publica o con el token; se aceptan ambos. Si hbbr
+                // corre sin clave (key vacia), como el original, no se valida nada.
+                if !key.is_empty()
+                    && rf.licence_key != key
+                    && !crate::common::gk_is_admin(&rf.licence_key)
+                {
                     log::warn!("Relay authentication failed from {} - invalid key", addr);
                     return;
                 }

@@ -216,3 +216,44 @@ async fn check_software_update_() -> hbb_common::ResultType<()> {
     }
     Ok(())
 }
+// ---------------------------------------------------------------------------
+// Gokiebox: "solo los administradores inician conexiones".
+//
+// Si la variable de entorno GK_ADMIN_TOKEN tiene valor, hbbs solo deja INICIAR
+// una conexion (PunchHoleRequest / RequestRelay hacia otro ID) a quien mande
+// `licence_key == GK_ADMIN_TOKEN`. El registro de equipos (RegisterPeer /
+// RegisterPk) y las respuestas del lado controlado no cambian. hbbr, si tiene
+// clave (-k), acepta la clave publica O el token.
+//
+// Si GK_ADMIN_TOKEN esta vacia o no existe, el comportamiento es el original.
+// El token NUNCA se escribe en el codigo ni en los logs: solo se lee del entorno.
+// ---------------------------------------------------------------------------
+
+/// Token de administrador leido una sola vez de GK_ADMIN_TOKEN (vacio = desactivado).
+#[allow(dead_code)]
+pub(crate) fn gk_admin_token() -> &'static str {
+    static TOKEN: once_cell::sync::Lazy<String> = once_cell::sync::Lazy::new(|| {
+        std::env::var("GK_ADMIN_TOKEN")
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    });
+    TOKEN.as_str()
+}
+
+/// Comparacion en tiempo constante (para no filtrar el token por tiempos de respuesta).
+#[allow(dead_code)]
+pub(crate) fn gk_ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// true si `licence_key` es el token de administrador (y el token esta configurado).
+#[allow(dead_code)]
+pub(crate) fn gk_is_admin(licence_key: &str) -> bool {
+    let token = gk_admin_token();
+    !token.is_empty() && gk_ct_eq(licence_key, token)
+}
